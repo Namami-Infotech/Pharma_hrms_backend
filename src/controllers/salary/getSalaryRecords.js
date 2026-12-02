@@ -1,6 +1,16 @@
 const db = require('../../config/db');
-const { calculateWeeklyOffs } = require('./salaryHelper');
 const { ensureCasualLeaveAccrual } = require('../leave/leaveHelper');
+
+const addDateRange = (dateKeys, startDate, endDate) => {
+  const current = new Date(`${startDate}T00:00:00.000Z`);
+  const end = new Date(`${endDate}T00:00:00.000Z`);
+  if (isNaN(current.getTime()) || isNaN(end.getTime())) return;
+
+  while (current <= end) {
+    dateKeys.add(current.toISOString().slice(0, 10));
+    current.setUTCDate(current.getUTCDate() + 1);
+  }
+};
 
 const getSalaryRecords = async (req, res) => {
   const response = { success: false, message: '', data: [] };
@@ -36,14 +46,18 @@ const getSalaryRecords = async (req, res) => {
   const lastDay = `${year}-${monthStr}-${String(daysInMonth).padStart(2, '0')}`;
 
   try {
-    // 1. Fetch holidays count
-    let holidays = 0;
+    // 1. Fetch holiday dates so they can be counted once with attendance and weekly offs.
+    const holidayDateKeys = new Set();
     try {
       const [holRows] = await db.query(
-        `SELECT COUNT(date) AS HolidayCount FROM Holidays WHERE MONTH(date) = ? AND YEAR(date) = ?`,
-        [month, year]
+        `SELECT DISTINCT DATE_FORMAT(date, '%Y-%m-%d') AS holidayDate
+         FROM Holidays
+         WHERE date BETWEEN ? AND ?`,
+        [firstDay, lastDay]
       );
-      if (holRows && holRows.length > 0) holidays = parseInt(holRows[0].HolidayCount, 10) || 0;
+      for (const row of holRows) {
+        if (row.holidayDate) holidayDateKeys.add(String(row.holidayDate).slice(0, 10));
+      }
     } catch (_) {}
 
     // 2. Fetch all active employees who joined on or before this month
@@ -51,6 +65,7 @@ const getSalaryRecords = async (req, res) => {
     let empQuery = `
       SELECT 
         e.id, e.EmpId, e.Name, e.Department, e.Designation, e.Shift, e.WeekOff, e.JoinDate,
+        DATE_FORMAT(e.JoinDate, '%Y-%m-%d') as joinDateKey,
         COALESCE(e.da, 0) as da,
         COALESCE(ss.gross_salary, 0) as ss_gross,
         COALESCE(ss.basic_salary, s_old.Basic_Salary, e.basic_salary, 0) as basic_salary,
@@ -59,7 +74,10 @@ const getSalaryRecords = async (req, res) => {
         COALESCE(ss.special_allowance, e.special_allowance, 0) as special_allowance,
         COALESCE(ss.epf, e.pf_deduction, 0) as epf,
         COALESCE(ss.esi, e.esi_deduction, 0) as esi,
-        COALESCE(ss.other_deduction, e.other_deduction, 0) as other_deduction
+        COALESCE(ss.other_deduction, e.other_deduction, 0) as other_deduction,
+        COALESCE(e.lwf, 0) as lwf,
+        COALESCE(e.tds, 0) as tds,
+        COALESCE(e.advance, 0) as advance
       FROM Employees e
       LEFT JOIN salary_structure_new ss ON e.EmpId = ss.empId
       LEFT JOIN salary_structure s_old ON e.EmpId = s_old.EmpId
@@ -80,11 +98,11 @@ const getSalaryRecords = async (req, res) => {
       return res.json(response);
     }
 
-    // 3. Fetch actual attendance counts for this month & year
-    const attendanceMap = {};
+    // 3. Fetch actual attendance dates for this month & year
+    const attendanceDateMap = {};
     try {
       const [attRows] = await db.query(
-        `SELECT EmpId, COUNT(DISTINCT att_date) as presentCount FROM (
+        `SELECT EmpId, DATE_FORMAT(att_date, '%Y-%m-%d') as attendanceDate FROM (
            SELECT EmpId, Date as att_date FROM Attendance 
            WHERE MONTH(Date) = ? AND YEAR(Date) = ? AND (Status IS NULL OR LOWER(Status) != 'absent')
            UNION
@@ -92,29 +110,31 @@ const getSalaryRecords = async (req, res) => {
            WHERE MONTH(DateTime) = ? AND YEAR(DateTime) = ? AND (Status IS NULL OR LOWER(Status) != 'absent')
          ) as combined
          WHERE att_date IS NOT NULL
-         GROUP BY EmpId`,
+         GROUP BY EmpId, DATE_FORMAT(att_date, '%Y-%m-%d')`,
         [month, year, month, year]
       );
       for (const row of attRows) {
-        attendanceMap[row.EmpId] = parseInt(row.presentCount, 10) || 0;
+        if (!attendanceDateMap[row.EmpId]) attendanceDateMap[row.EmpId] = new Set();
+        if (row.attendanceDate) attendanceDateMap[row.EmpId].add(String(row.attendanceDate).slice(0, 10));
       }
     } catch (_) {}
 
     // 4. Fetch approved casual leaves for this month
-    const leavesMap = {};
+    const leaveRangesMap = {};
     try {
       const [leaveRows] = await db.query(
-        `SELECT EmpId, SUM(
-           DATEDIFF(LEAST(?, EndDate), GREATEST(?, StartDate)) + 1
-         ) AS leaveDays
+        `SELECT EmpId,
+                DATE_FORMAT(StartDate, '%Y-%m-%d') AS startDate,
+                DATE_FORMAT(EndDate, '%Y-%m-%d') AS endDate
          FROM Leaves
          WHERE category = 'CL' AND Status = 'Approved'
            AND StartDate <= ? AND EndDate >= ?
-         GROUP BY EmpId`,
-        [lastDay, firstDay, lastDay, firstDay]
+        `,
+        [lastDay, firstDay]
       );
       for (const row of leaveRows) {
-        leavesMap[row.EmpId] = parseInt(row.leaveDays, 10) || 0;
+        if (!leaveRangesMap[row.EmpId]) leaveRangesMap[row.EmpId] = [];
+        leaveRangesMap[row.EmpId].push({ startDate: row.startDate, endDate: row.endDate });
       }
     } catch (_) {}
 
@@ -170,40 +190,53 @@ const getSalaryRecords = async (req, res) => {
       } catch (_) {}
 
       // Attendance & Leaves
-      const presentDays = attendanceMap[empId] || 0;
-      const paidLeaveDays = leavesMap[empId] || 0;
-      const totalWorkingDaysAttended = presentDays + paidLeaveDays;
+      const joinDateKey = emp.joinDateKey ? String(emp.joinDateKey).slice(0, 10) : null;
+      const firstEligibleDate = joinDateKey && joinDateKey > firstDay ? joinDateKey : firstDay;
+      const eligibleAttendanceDateKeys = new Set(
+        [...(attendanceDateMap[empId] || [])].filter(dateKey => dateKey >= firstEligibleDate && dateKey <= lastDay)
+      );
+      const paidCasualLeaveDateKeys = new Set();
+      for (const leave of leaveRangesMap[empId] || []) {
+        const startDate = String(leave.startDate).slice(0, 10);
+        const endDate = String(leave.endDate).slice(0, 10);
+        const clippedStart = startDate > firstEligibleDate ? startDate : firstEligibleDate;
+        const clippedEnd = endDate < lastDay ? endDate : lastDay;
+        if (clippedStart <= clippedEnd) addDateRange(paidCasualLeaveDateKeys, clippedStart, clippedEnd);
+      }
+      const presentDays = eligibleAttendanceDateKeys.size;
+      const paidLeaveDays = paidCasualLeaveDateKeys.size;
+      const totalWorkingDaysAttended = new Set([
+        ...eligibleAttendanceDateKeys,
+        ...paidCasualLeaveDateKeys,
+      ]).size;
 
       // Weekly Off Calculation for employee
       // "employee add pe weekoff add ho rha hai and employee ke weekoff pe basic salary ni cut hogi bt day allowance hogi dA only working days ke liye hai"
       const weekOffName = emp.WeekOff || 'Sunday';
-      const totalWeeklyOffs = calculateWeeklyOffs(year, month, weekOffName);
-      const totalWorkingDaysInMonth = Math.max(1, daysInMonth - totalWeeklyOffs);
-
-      // Handle employee joining during this month
-      let eligibleWeeklyOffs = totalWeeklyOffs;
-      let eligibleWorkingDays = totalWorkingDaysInMonth;
-      if (emp.JoinDate) {
-        const jd = new Date(emp.JoinDate);
-        if (jd.getFullYear() === year && (jd.getMonth() + 1) === month) {
-          const startDay = jd.getDate();
-          eligibleWeeklyOffs = 0;
-          const daysOfWeek = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-          const cleanName = String(weekOffName).toLowerCase().trim();
-          const targetDay = daysOfWeek.indexOf(cleanName) !== -1 ? daysOfWeek.indexOf(cleanName) : 0;
-          for (let d = startDay; d <= daysInMonth; d++) {
-            const dt = new Date(year, month - 1, d);
-            if (dt.getDay() === targetDay) eligibleWeeklyOffs++;
-          }
-          const totalCalendarDays = daysInMonth - startDay + 1;
-          eligibleWorkingDays = Math.max(1, totalCalendarDays - eligibleWeeklyOffs);
+      const daysOfWeek = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+      const cleanName = String(weekOffName).toLowerCase().trim();
+      const weekOffDay = daysOfWeek.indexOf(cleanName);
+      const weekOffDateKeys = new Set();
+      const firstEligibleDay = parseInt(firstEligibleDate.slice(8, 10), 10);
+      for (let day = firstEligibleDay; day <= daysInMonth; day++) {
+        const date = new Date(year, month - 1, day);
+        if (date.getDay() === (weekOffDay === -1 ? 0 : weekOffDay)) {
+          weekOffDateKeys.add(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`);
         }
       }
+      const eligibleWeeklyOffs = weekOffDateKeys.size;
+      const eligibleHolidayDateKeys = new Set(
+        [...holidayDateKeys].filter(dateKey => dateKey >= firstEligibleDate && dateKey <= lastDay)
+      );
 
-      // Basic Payable Days: Weekoffs are NOT cut if employee attended work
+      // Count each paid calendar date once, including holidays and weekly offs.
+      const paidDateKeys = new Set([...eligibleAttendanceDateKeys, ...paidCasualLeaveDateKeys]);
       let basicPayableDays = 0;
-      if (totalWorkingDaysAttended > 0) {
-        basicPayableDays = Math.min(daysInMonth, totalWorkingDaysAttended + eligibleWeeklyOffs);
+      if (paidDateKeys.size > 0) {
+        for (const dateKeys of [weekOffDateKeys, eligibleHolidayDateKeys]) {
+          for (const dateKey of dateKeys) paidDateKeys.add(dateKey);
+        }
+        basicPayableDays = Math.min(daysInMonth, paidDateKeys.size);
       }
       const basicDayRatio = daysInMonth > 0 ? (basicPayableDays / daysInMonth) : 0;
 
@@ -236,21 +269,30 @@ const getSalaryRecords = async (req, res) => {
       // DA is earned strictly on actual working days (presentDays), NOT on weekoffs:
       let actualDa = 0;
       if (definedDa > 0 && presentDays > 0) {
-        const daPerWorkingDay = eligibleWorkingDays > 0 ? (definedDa / eligibleWorkingDays) : (definedDa / daysInMonth);
-        actualDa = Math.min(Math.round(definedDa), Math.round(daPerWorkingDay * presentDays));
+        actualDa = Math.round(definedDa * presentDays);
       }
 
       const totalEarning = actualBasic + actualDa + actualHra + actualConv + actualSpecial;
 
-      // 3. Deductions (pro-rated PF, ESI, other deductions, and approved advance)
-      const epfRate = parseFloat(emp.epf) || Math.round(Math.min(definedBasic, 15000) * 0.12);
-      const esiRate = parseFloat(emp.esi) || (definedGross <= 21000 ? Math.round(definedGross * 0.0075) : 0);
+      // 3. Deductions (pro-rated configured deductions and approved advance)
+      const epfRate = parseFloat(emp.epf) || 0;
+      const esiRate = parseFloat(emp.esi) || 0;
       const otherRate = parseFloat(emp.other_deduction) || 0;
       const actualPf = Math.min(totalEarning, Math.round(epfRate * basicDayRatio));
       const actualEsi = Math.min(totalEarning, Math.round(esiRate * basicDayRatio));
       const actualOther = Math.min(totalEarning, Math.round(otherRate * basicDayRatio));
-      const advanceDeduction = advanceMap[empId] || 0;
-      const totalDeductions = Math.min(totalEarning, actualPf + actualEsi + actualOther + Math.round(advanceDeduction));
+      const actualLwf = Math.min(totalEarning, Math.round((parseFloat(emp.lwf) || 0) * basicDayRatio));
+      const actualTds = Math.min(totalEarning, Math.round((parseFloat(emp.tds) || 0) * basicDayRatio));
+      const approvedAdvance = advanceMap[empId] || 0;
+      const advance = approvedAdvance > 0 ? approvedAdvance : (parseFloat(emp.advance) || 0);
+      const actualAdvance = Math.min(
+        totalEarning,
+        approvedAdvance > 0 ? Math.round(approvedAdvance) : Math.round(advance * basicDayRatio)
+      );
+      const totalDeductions = Math.min(
+        totalEarning,
+        actualPf + actualEsi + actualOther + actualLwf + actualTds + actualAdvance
+      );
 
       // 4. Employee approved expenses (Reimbursement)
       const approvedExpense = expenseMap[empId] || 0;
@@ -276,7 +318,7 @@ const getSalaryRecords = async (req, res) => {
         TotalGrossSalary: definedGross, // Gross package excluding DA (Basic + HRA + Conv. + Special)
         GrossSalary: definedGross,      // Defined gross package alias
         TotalEarning: totalEarning,     // Actual earnings as per attendance, weekoffs & DA rules
-        TotalDeductions: totalDeductions, // Deductions (PF, ESI, Other, Advance)
+        TotalDeductions: totalDeductions, // PF, ESI, other, LWF, TDS, and advance
         OtherDeduction: actualOther,
         Expense: reimbursement,
         Reimbursement: reimbursement,
