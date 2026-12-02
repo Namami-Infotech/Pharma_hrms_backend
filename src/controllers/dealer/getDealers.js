@@ -524,6 +524,7 @@ const getDealers = async (req, res) => {
       dealer.State =
         dealer['Dealer State'] ||
         dealer['State'] ||
+        dealer['Doctor State'] ||
         '';
 
       dealer.DealerName =
